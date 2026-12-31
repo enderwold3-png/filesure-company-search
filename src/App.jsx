@@ -32,69 +32,58 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#EEF0FF] text-[#1E293B]">
       <Header totalRecords={totalRecords} onBrandClick={resetAll} />
 
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
-        {/* Hero Intro */}
-        <section className="max-w-2xl">
-          <span className="inline-flex items-center rounded-[8px] border border-[#A5B4FC] bg-[#C7D2FE]/60 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#1E1B4B]">
-            Corporate Registry Intelligence
-          </span>
-          <h1 className="mt-3 text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-[#1E1B4B] leading-tight">
-            Indian Company Search Platform
-          </h1>
-          <p className="mt-2 text-sm sm:text-base text-[#475569] leading-relaxed">
-            Look up registered Indian entities, trace former corporate names, and
-            verify CIN filings with intelligent, typo-tolerant search.
-          </p>
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 sm:px-6 lg:px-8 py-8 sm:py-12 space-y-8">
+        {/* Centered Hero + Search Row (matches reference style) */}
+        <section aria-label="Company search" className="space-y-6">
+          <div className="text-center max-w-2xl mx-auto">
+            <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-[#1E293B]">
+              Find any Indian company
+            </h1>
+            <p className="mt-2 text-sm sm:text-base text-[#475569]">
+              Search by registered name, previous name, or CIN — even if the spelling is not exact
+            </p>
+          </div>
+
+          <div className="w-full">
+            <SearchBar
+              value={query}
+              onChange={setQuery}
+              onClear={clearQuery}
+              wasTruncated={searchResponse.wasTruncated}
+              disabled={isLoading || Boolean(error)}
+            />
+
+            <FilterBar
+              states={states}
+              statuses={statuses}
+              stateFilter={stateFilter}
+              statusFilter={statusFilter}
+              onStateChange={setStateFilter}
+              onStatusChange={setStatusFilter}
+              onClearFilters={clearFilters}
+              onResetAll={resetAll}
+              hasQuery={Boolean(query.trim())}
+              totalMatches={searchResponse.totalMatches}
+              isEmptySearch={searchResponse.isEmptySearch}
+              disabled={isLoading || Boolean(error)}
+            />
+          </div>
         </section>
 
-        {/* Search & Filter Panel */}
-        <section aria-label="Search and filters" className="fs-box p-4 sm:p-6 shadow-xs">
-          <SearchBar
-            value={query}
-            onChange={setQuery}
-            onClear={clearQuery}
-            wasTruncated={searchResponse.wasTruncated}
-            disabled={isLoading || Boolean(error)}
-          />
-
-          <FilterBar
-            states={states}
-            statuses={statuses}
-            stateFilter={stateFilter}
-            statusFilter={statusFilter}
-            onStateChange={setStateFilter}
-            onStatusChange={setStatusFilter}
-            onClearFilters={clearFilters}
-            onResetAll={resetAll}
-            hasQuery={Boolean(query.trim())}
-            totalMatches={searchResponse.totalMatches}
-            isEmptySearch={searchResponse.isEmptySearch}
-            disabled={isLoading || Boolean(error)}
-          />
-        </section>
-
-        {/* Main Results / State Area */}
+        {/* Results / State Area */}
         {isLoading ? (
-          <div
-            role="status"
-            aria-live="polite"
-            className="fs-box p-5 sm:p-6 shadow-xs"
-          >
-            <div className="space-y-4">
-              <div className="h-4 w-48 rounded-[8px] bg-[#E0E7FF]" />
-              <div className="space-y-3 pt-1">
-                {[1, 2, 3].map((row) => (
-                  <div key={row} className="h-24 w-full rounded-[12px] bg-[#EEF0FF]" />
-                ))}
+          <div role="status" aria-live="polite" className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {[1, 2].map((card) => (
+              <div key={card} className="fs-box p-6 space-y-3">
+                <div className="h-5 w-2/3 rounded-[8px] bg-[#E0E7FF]" />
+                <div className="h-4 w-1/2 rounded-[8px] bg-[#EEF0FF]" />
+                <div className="h-4 w-1/3 rounded-[8px] bg-[#EEF0FF]" />
               </div>
-            </div>
+            ))}
             <span className="sr-only">Loading company dataset…</span>
           </div>
         ) : error ? (
-          <div
-            role="alert"
-            className="fs-box p-6 sm:p-8 text-center shadow-xs"
-          >
+          <div role="alert" className="fs-box p-6 sm:p-8 text-center">
             <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-[12px] bg-rose-50 text-rose-700 border border-rose-200">
               <AlertTriangle className="h-5 w-5" aria-hidden="true" />
             </div>
@@ -139,11 +128,11 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t-2 border-[#A5B4FC] bg-[#C7D2FE]/50">
+      <footer className="border-t border-[#A5B4FC] bg-[#C7D2FE]/45">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#475569]">
           <span className="font-semibold text-[#1E1B4B]">FileSure – Company Search</span>
           <span>
-            Verified index of {totalRecords || 600} Indian corporate records (fictional dataset).
+            {totalRecords || 600} fictional Indian corporate records
           </span>
         </div>
       </footer>
