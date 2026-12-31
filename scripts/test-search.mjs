@@ -47,60 +47,147 @@ test('Empty CSV and BOM handling', () => {
   assert.equal(bomParsed.totalCount, 600);
 });
 
-test('Empty and whitespace-only queries return empty search state', () => {
-  const empty = searchCompanies(index, { query: '' });
-  assert.equal(empty.isEmptySearch, true);
-  assert.equal(empty.totalMatches, 0);
-
-  const spaces = searchCompanies(index, { query: '    \t   ' });
-  assert.equal(spaces.isEmptySearch, true);
-  assert.equal(spaces.totalMatches, 0);
+test('All 600 registered company names rank themselves #1', () => {
+  for (const company of dataset.companies) {
+    const res = searchCompanies(index, { query: company.name });
+    assert.ok(res.totalMatches >= 1, `No match for ${company.name}`);
+    assert.equal(
+      res.results[0].company.name,
+      company.name,
+      `Expected ${company.name} first, got ${res.results[0].company.name}`
+    );
+    assert.equal(res.results[0].matchType, 'name-exact');
+  }
 });
 
-test('Exact registered company name search returns top exact match(es)', () => {
-  const res = searchCompanies(index, { query: 'Chandika Textiles Private Limited' });
-  assert.equal(res.isEmptySearch, false);
-  assert.ok(res.totalMatches >= 3);
-  assert.equal(res.results[0].company.name, 'Chandika Textiles Private Limited');
-  assert.equal(res.results[0].matchType, 'name-exact');
+test('All 90 previous company names are found and ranked after exact registered names', () => {
+  const registeredCoreSet = new Set(dataset.companies.map((c) => c.coreName));
+
+  for (const company of dataset.companies) {
+    if (!company.oldName) continue;
+    const res = searchCompanies(index, { query: company.oldName });
+    const match = res.results.find((r) => r.company.id === company.id);
+    assert.ok(match, `Missing old-name match for ${company.oldName}`);
+    assert.ok(
+      match.matchReason === 'old_name' || match.matchReason === 'both',
+      `Expected old_name/both for ${company.oldName}, got ${match.matchReason}`
+    );
+    assert.equal(match.matchType, 'old-name-exact');
+
+    // If no company in the dataset has this exact core name as its current registered name,
+    // the top result must be an exact previous-name match for this old name.
+    if (!registeredCoreSet.has(company.coreOldNames[0])) {
+      assert.equal(
+        res.results[0].matchType,
+        'old-name-exact',
+        `Expected old-name-exact first for unique old name ${company.oldName}`
+      );
+      assert.ok(
+        res.results[0].company.oldNames.includes(company.oldName),
+        `Expected top result to have old name ${company.oldName}`
+      );
+    } else {
+      // Otherwise exact registered-name matches must come before old-name matches
+      assert.equal(res.results[0].matchType, 'name-exact');
+    }
+  }
 });
 
-test('Legal suffix variation (Pvt Ltd vs Private Limited) matches cleanly', () => {
-  const res = searchCompanies(index, { query: 'Quillon Agro India Pvt Ltd' });
-  assert.ok(res.totalMatches >= 1);
-  assert.equal(res.results[0].company.name, 'Quillon Agro India Private Limited');
+test('All 600 CIN numbers return an exact single match', () => {
+  for (const company of dataset.companies) {
+    const res = searchCompanies(index, { query: company.companyNumber });
+    assert.equal(res.totalMatches, 1, `Expected 1 result for CIN ${company.companyNumber}`);
+    assert.equal(res.results[0].company.companyNumber, company.companyNumber);
+    assert.equal(res.results[0].matchType, 'cin-exact');
+    assert.equal(res.results[0].matchReason, 'cin');
+  }
 });
 
-test('Previous/old company name search flags matchReason as old_name', () => {
-  const res = searchCompanies(index, { query: 'Everline Foods Pvt Ltd' });
-  const target = res.results.find(
-    (r) => r.company.companyNumber === 'U91543WB1991PTC100411'
-  );
-  assert.ok(target, 'Expected Quillon Agro India Private Limited to appear');
-  assert.equal(target.matchReason, 'old_name');
-  assert.equal(target.company.oldName, 'Everline Foods Pvt Ltd');
-});
+test('Regression: Everline test suite (exactness, ranking, and zero unrelated noise)', () => {
+  const q1 = searchCompanies(index, { query: 'Everline Foods Pvt Ltd' });
+  assert.equal(q1.totalMatches, 1);
+  assert.equal(q1.results[0].company.name, 'Quillon Agro India Private Limited');
+  assert.equal(q1.results[0].matchType, 'old-name-exact');
+  assert.equal(q1.results[0].matchReason, 'old_name');
 
-test('Fuzzy search tolerates spelling mistakes in current and previous names', () => {
-  const typoCurrent = searchCompanies(index, { query: 'Bulepeak Chemcials' });
+  const q2 = searchCompanies(index, { query: 'Everline Foods Private Limited' });
+  assert.equal(q2.totalMatches, 1);
+  assert.equal(q2.results[0].company.name, 'Quillon Agro India Private Limited');
+  assert.equal(q2.results[0].matchType, 'old-name-exact');
+
+  const q3 = searchCompanies(index, { query: 'Everline Foods' });
+  assert.equal(q3.totalMatches, 1);
+  assert.equal(q3.results[0].company.name, 'Quillon Agro India Private Limited');
+
+  const q4 = searchCompanies(index, { query: 'Everline' });
+  assert.equal(q4.totalMatches, 27);
   assert.ok(
-    typoCurrent.results.some((r) => r.company.name.includes('Bluepeak Chemicals')),
-    'Expected Bluepeak Chemicals match for typo query'
+    q4.results.every(
+      (r) =>
+        r.company.coreName.includes('everline') ||
+        r.company.coreOldNames.some((o) => o.includes('everline'))
+    ),
+    'All Everline results must genuinely contain Everline'
   );
+  // Registered Everline companies must rank before old-name-only Everline companies
+  const firstOldOnlyIdx = q4.results.findIndex((r) => r.matchReason === 'old_name');
+  const lastNameIdx = q4.results.findLastIndex((r) => r.matchReason === 'name');
+  if (firstOldOnlyIdx !== -1 && lastNameIdx !== -1) {
+    assert.ok(lastNameIdx < firstOldOnlyIdx);
+  }
 
-  const typoOld = searchCompanies(index, { query: 'Harborly Electrcals' });
+  const q5 = searchCompanies(index, { query: 'Everline Food' });
+  assert.equal(q5.totalMatches, 1);
+  assert.equal(q5.results[0].company.name, 'Quillon Agro India Private Limited');
+});
+
+test('Legal suffix, case, whitespace, and punctuation normalization', () => {
+  const variants = [
+    '  EVERLINE - FOODS (PVT.) LTD. ',
+    'everline foods private limited',
+    'Everline Foods LLP',
+    'Everline Foods Ltd',
+  ];
+  for (const variant of variants) {
+    const res = searchCompanies(index, { query: variant });
+    assert.equal(res.totalMatches, 1, `Expected 1 result for "${variant}"`);
+    assert.equal(res.results[0].company.name, 'Quillon Agro India Private Limited');
+  }
+
+  const parens = searchCompanies(index, { query: 'Girnar Infra India Limited' });
   assert.ok(
-    typoOld.results.some((r) => r.company.companyNumber === 'U16488TG1997PTC100685'),
-    'Expected Manthan Logistics (formerly Harbourly Electricals) match'
+    parens.results.some((r) => r.company.name === 'Girnar Infra (India) Limited')
   );
 });
 
-test('Exact, prefix, partial, and lowercase CIN matching', () => {
-  const exact = searchCompanies(index, { query: 'U63241UP2023PTC100000' });
-  assert.equal(exact.totalMatches, 1);
-  assert.equal(exact.results[0].matchType, 'cin-exact');
-  assert.equal(exact.results[0].matchReason, 'cin');
+test('Fuzzy search tolerates typos, swaps, missing, and extra letters without unrelated noise', () => {
+  const swapped = searchCompanies(index, { query: 'Bulepeak Chemcials' });
+  assert.ok(swapped.totalMatches >= 1 && swapped.totalMatches <= 10);
+  assert.equal(swapped.results[0].company.name, 'Bluepeak Chemicals Private Limited');
 
+  const missing = searchCompanies(index, { query: 'Harborly Electrcals' });
+  assert.ok(
+    missing.results.some((r) => r.company.companyNumber === 'U16488TG1997PTC100685')
+  );
+  assert.ok(missing.totalMatches <= 15);
+
+  const extra = searchCompanies(index, { query: 'Chandiika Textiless' });
+  assert.ok(
+    extra.results.some((r) => r.company.name.includes('Chandika Textiles'))
+  );
+  assert.ok(extra.totalMatches <= 15);
+});
+
+test('Partial company name searches rank prefix/strong matches above broader ones', () => {
+  const partial = searchCompanies(index, { query: 'Quillon Agro' });
+  assert.ok(partial.totalMatches >= 2);
+  assert.equal(partial.results[0].company.name, 'Quillon Agro Private Limited');
+  assert.ok(
+    partial.results.some((r) => r.company.name === 'Quillon Agro India Private Limited')
+  );
+});
+
+test('Partial and lowercase CIN matching', () => {
   const lower = searchCompanies(index, { query: 'u26441rj1988plc100137' });
   assert.equal(lower.totalMatches, 1);
   assert.equal(lower.results[0].company.companyNumber, 'U26441RJ1988PLC100137');
@@ -114,15 +201,27 @@ test('Exact, prefix, partial, and lowercase CIN matching', () => {
   assert.equal(tail.results[0].company.companyNumber, 'U33535DL1998PTC182063');
 });
 
-test('State and Status filters work alone and combined with search', () => {
-  const onlyState = searchCompanies(index, { state: 'Karnataka' });
-  assert.ok(onlyState.totalMatches > 0);
-  assert.ok(onlyState.results.every((r) => r.company.state === 'Karnataka'));
+test('Empty, whitespace-only, incorrect, and very long inputs', () => {
+  const empty = searchCompanies(index, { query: '' });
+  assert.equal(empty.isEmptySearch, true);
 
-  const onlyStatus = searchCompanies(index, { status: 'Under Liquidation' });
-  assert.ok(onlyStatus.totalMatches > 0);
-  assert.ok(onlyStatus.results.every((r) => r.company.status === 'Under Liquidation'));
+  const spaces = searchCompanies(index, { query: '   \t   ' });
+  assert.equal(spaces.isEmptySearch, true);
 
+  const incorrect = searchCompanies(index, { query: 'Bluepekxzz' });
+  assert.equal(incorrect.totalMatches, 0);
+  assert.ok(incorrect.suggestions.length > 0);
+
+  const veryLong = 'Bluepeak '.repeat(60);
+  const longRes = searchCompanies(index, { query: veryLong });
+  assert.equal(longRes.wasTruncated, true);
+  assert.ok(longRes.effectiveQuery.length <= MAX_QUERY_LENGTH);
+
+  const specials = searchCompanies(index, { query: '(India) & [Ltd] .*+?^${}|\\' });
+  assert.ok(Array.isArray(specials.results));
+});
+
+test('State and Status filters combine cleanly and detect filter conflicts', () => {
   const combined = searchCompanies(index, {
     query: 'Indrayani Chemicals Private Limited',
     state: 'Rajasthan',
@@ -134,38 +233,15 @@ test('State and Status filters work alone and combined with search', () => {
       (r) => r.company.state === 'Rajasthan' && r.company.status === 'Active'
     )
   );
-  // Check duplicate-in-state count is surfaced accurately (3 Indrayani Chemicals in Rajasthan)
   assert.equal(combined.results[0].duplicateInStateCount, 3);
-});
 
-test('Filter conflict provides unfiltered count and helpful hint', () => {
-  const res = searchCompanies(index, {
+  const conflict = searchCompanies(index, {
     query: 'U91543WB1991PTC100411',
     state: 'Karnataka',
   });
-  assert.equal(res.totalMatches, 0);
-  assert.equal(res.unfilteredMatchCount, 1);
-  assert.ok(res.filterHint && res.filterHint.includes('West Bengal'));
-});
-
-test('No-results query produces real alternative suggestions', () => {
-  const res = searchCompanies(index, { query: 'Bluepekxzz' });
-  assert.equal(res.totalMatches, 0);
-  assert.ok(res.suggestions.length > 0, 'Expected at least 1 real suggestion');
-  // Every suggestion must correspond to real text from the dataset
-  for (const s of res.suggestions) {
-    assert.ok(s.label.length > 0);
-  }
-});
-
-test('Very long inputs and special regex characters never crash', () => {
-  const veryLong = 'Bluepeak '.repeat(60);
-  const longRes = searchCompanies(index, { query: veryLong });
-  assert.equal(longRes.wasTruncated, true);
-  assert.ok(longRes.effectiveQuery.length <= MAX_QUERY_LENGTH);
-
-  const specials = searchCompanies(index, { query: '(India) & [Ltd] .*+?^${}|\\' });
-  assert.ok(Array.isArray(specials.results));
+  assert.equal(conflict.totalMatches, 0);
+  assert.equal(conflict.unfilteredMatchCount, 1);
+  assert.ok(conflict.filterHint && conflict.filterHint.includes('West Bengal'));
 });
 
 const failed = results.filter((r) => !r.passed);

@@ -19,8 +19,8 @@ function parseOldNames(rawOldName) {
 /**
  * Normalizes company text for consistent matching:
  * - lowercases
- * - standardizes common Indian legal suffixes (Pvt Ltd <-> Private Limited, Ltd <-> Limited)
- * - removes parentheses and punctuation noise
+ * - removes parentheses, dots, commas, and punctuation noise
+ * - standardizes common Indian legal suffixes (Pvt -> Private, Ltd -> Limited, LLP -> LLP)
  * - collapses repeated whitespace
  */
 export function normalizeCompanyText(value) {
@@ -28,8 +28,22 @@ export function normalizeCompanyText(value) {
   return String(value)
     .toLowerCase()
     .replace(/[().,&/\\-]+/g, ' ')
-    .replace(/\bpvt\.?\b/g, 'private')
-    .replace(/\bltd\.?\b/g, 'limited')
+    .replace(/\bpvt\b/g, 'private')
+    .replace(/\bltd\b/g, 'limited')
+    .replace(/\bl\s+l\s+p\b/g, 'llp')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Strips common Indian legal suffixes (Pvt, Private, Ltd, Limited, LLP)
+ * so matching focuses on the actual distinctive company name.
+ */
+export function stripLegalSuffixes(value) {
+  const normalized = normalizeCompanyText(value);
+  if (!normalized) return '';
+  return normalized
+    .replace(/\b(private|pvt|limited|ltd|llp)\b/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -56,7 +70,7 @@ function parseCapital(rawCapital) {
 
 /**
  * Maps a raw parsed CSV row into the app's clean company object.
- * Supports minor header variations while defaulting to the exact provided CSV schema.
+ * Preserves original display strings while precomputing normalized & suffix-stripped fields.
  */
 function normalizeRow(row, rowIndex) {
   const companyNumber = String(
@@ -79,6 +93,10 @@ function normalizeRow(row, rowIndex) {
   }
 
   const oldNames = parseOldNames(oldName);
+  const normalizedName = normalizeCompanyText(name);
+  const coreName = stripLegalSuffixes(name);
+  const normalizedOldNames = oldNames.map(normalizeCompanyText);
+  const coreOldNames = oldNames.map(stripLegalSuffixes);
 
   return {
     id: companyNumber || `row-${rowIndex}`,
@@ -91,8 +109,16 @@ function normalizeRow(row, rowIndex) {
     incorporatedYear: extractYear(incorporated),
     status,
     paidUpCapitalInr,
-    normalizedName: normalizeCompanyText(name),
-    normalizedOldName: normalizeCompanyText(oldName),
+    normalizedName,
+    coreName,
+    coreNameTokens: coreName ? coreName.split(' ').filter(Boolean) : [],
+    normalizedOldName: normalizedOldNames.join(' '),
+    normalizedOldNames,
+    coreOldName: coreOldNames.join(' '),
+    coreOldNames,
+    coreOldNameTokensList: coreOldNames.map((item) =>
+      item ? item.split(' ').filter(Boolean) : []
+    ),
     normalizedCin: companyNumber.toLowerCase(),
   };
 }

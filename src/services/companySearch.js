@@ -1,9 +1,10 @@
 import Fuse from 'fuse.js';
-import { normalizeCompanyText } from './csvLoader.js';
+import { normalizeCompanyText, stripLegalSuffixes } from './csvLoader.js';
 
 export const MAX_QUERY_LENGTH = 160;
 
-// Primary fuzzy search configuration tuned for Indian company names & minor typos
+// Primary Fuse.js index operates strictly on suffix-stripped core names
+// so legal suffixes like "Private Limited" or "Pvt Ltd" never pollute fuzzy matches.
 const PRIMARY_FUSE_OPTIONS = {
   includeScore: true,
   includeMatches: true,
@@ -11,24 +12,21 @@ const PRIMARY_FUSE_OPTIONS = {
   minMatchCharLength: 2,
   threshold: 0.34,
   keys: [
-    { name: 'name', weight: 1.0 },
-    { name: 'normalizedName', weight: 0.95 },
-    { name: 'oldName', weight: 0.85 },
-    { name: 'normalizedOldName', weight: 0.8 },
-    { name: 'companyNumber', weight: 0.45 },
+    { name: 'coreName', weight: 1.0 },
+    { name: 'coreOldNames', weight: 0.9 },
   ],
 };
 
-// Looser fuzzy search used ONLY to propose alternative searches when 0 results match
+// Looser Fuse.js index used ONLY to propose alternative searches when 0 results match
 const SUGGESTION_FUSE_OPTIONS = {
   includeScore: true,
   includeMatches: true,
   ignoreLocation: true,
   minMatchCharLength: 2,
-  threshold: 0.56,
+  threshold: 0.54,
   keys: [
-    { name: 'normalizedName', weight: 1.0 },
-    { name: 'normalizedOldName', weight: 0.9 },
+    { name: 'coreName', weight: 1.0 },
+    { name: 'coreOldNames', weight: 0.9 },
     { name: 'companyNumber', weight: 0.5 },
   ],
 };
@@ -41,12 +39,57 @@ const STATUS_SORT_PRIORITY = {
 };
 
 /**
+ * Optimal string alignment (restricted Damerau-Levenshtein) distance.
+ * Treats adjacent letter swaps (e.g. "bulepeak" vs "bluepeak") as distance 1,
+ * as well as single missing, extra, or substituted characters.
+ */
+function damerauLevenshtein(a, b) {
+  const lenA = a.length;
+  const lenB = b.length;
+  if (lenA === 0) return lenB;
+  if (lenB === 0) return lenA;
+  if (a === b) return 0;
+
+  const dp = Array.from({ length: lenA + 1 }, () => new Array(lenB + 1).fill(0));
+  for (let i = 0; i <= lenA; i += 1) dp[i][0] = i;
+  for (let j = 0; j <= lenB; j += 1) dp[0][j] = j;
+
+  for (let i = 1; i <= lenA; i += 1) {
+    for (let j = 1; j <= lenB; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      );
+      if (
+        i > 1 &&
+        j > 1 &&
+        a[i - 1] === b[j - 2] &&
+        a[i - 2] === b[j - 1]
+      ) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
+      }
+      dp[i][j] = val;
+    }
+  }
+
+  return dp[lenA][lenB];
+}
+
+/**
  * Cleans user input safely, collapsing repeated spaces and capping very long inputs
  * so fuzzy matching stays fast and layouts stay tidy.
  */
 export function cleanSearchQuery(rawQuery) {
   if (typeof rawQuery !== 'string') {
-    return { effectiveQuery: '', normalizedQuery: '', wasTruncated: false };
+    return {
+      effectiveQuery: '',
+      normalizedQuery: '',
+      coreQuery: '',
+      coreTokens: [],
+      wasTruncated: false,
+    };
   }
 
   const collapsed = rawQuery.replace(/\s+/g, ' ').trim();
@@ -55,9 +98,17 @@ export function cleanSearchQuery(rawQuery) {
     ? collapsed.slice(0, MAX_QUERY_LENGTH).trim()
     : collapsed;
 
+  const normalizedQuery = normalizeCompanyText(effectiveQuery);
+  const coreQuery = stripLegalSuffixes(effectiveQuery);
+  const rawTokens = coreQuery ? coreQuery.split(' ').filter(Boolean) : [];
+  const multiCharTokens = rawTokens.filter((t) => t.length >= 2);
+  const coreTokens = multiCharTokens.length > 0 ? multiCharTokens : rawTokens;
+
   return {
     effectiveQuery,
-    normalizedQuery: normalizeCompanyText(effectiveQuery),
+    normalizedQuery,
+    coreQuery,
+    coreTokens,
     wasTruncated,
   };
 }
@@ -71,7 +122,6 @@ export function looksLikeCinQuery(query) {
   const compact = query.replace(/\s+/g, '');
   if (compact.length < 3 || /\s/.test(query.trim())) return false;
 
-  // Contains digits with no regular multi-word name pattern (e.g. U63241UP..., 100137, PTC102)
   if (/^[ul]?\d{2,}/i.test(compact)) return true;
   if (/^(ptc|plc)\d+/i.test(compact)) return true;
   if (/\d{3,}/.test(compact) && /^[a-z0-9]+$/i.test(compact)) return true;
@@ -86,7 +136,6 @@ export function createCompanySearchIndex(companies) {
   const primaryFuse = new Fuse(safeCompanies, PRIMARY_FUSE_OPTIONS);
   const suggestionFuse = new Fuse(safeCompanies, SUGGESTION_FUSE_OPTIONS);
 
-  // Precompute duplicate name counts so similar/identical company names are easy to spot
   const nameCounts = new Map();
   const nameStateCounts = new Map();
 
@@ -107,9 +156,6 @@ export function createCompanySearchIndex(companies) {
   };
 }
 
-/**
- * Checks whether a company matches the active State and Status filters.
- */
 function matchesFilters(company, stateFilter, statusFilter) {
   if (stateFilter && company.state !== stateFilter) return false;
   if (statusFilter && company.status !== statusFilter) return false;
@@ -117,189 +163,365 @@ function matchesFilters(company, stateFilter, statusFilter) {
 }
 
 /**
- * Determines why a company matched the query (current name, previous name, CIN, or combination)
- * so the UI can clearly explain matches—especially when triggered by an old name.
+ * Scores how well a single query token matches a single target token.
+ * Returns { kind, quality } or null when there is no genuine match.
  */
-function inferMatchReason(company, effectiveQuery, normalizedQuery, fuseMatches = []) {
-  const compactQuery = effectiveQuery.replace(/\s+/g, '').toLowerCase();
-
-  const cinDirect =
-    compactQuery.length >= 2 && company.normalizedCin.includes(compactQuery);
-  if (cinDirect && looksLikeCinQuery(effectiveQuery)) {
-    return 'cin';
+function matchToken(queryToken, targetToken) {
+  if (queryToken === targetToken) {
+    return { kind: 'exact', quality: 1.0 };
   }
 
-  const nameContains =
-    normalizedQuery.length >= 2 && company.normalizedName.includes(normalizedQuery);
-  const oldNameContains =
-    Boolean(company.normalizedOldName) &&
-    normalizedQuery.length >= 2 &&
-    company.normalizedOldName.includes(normalizedQuery);
-
-  if (nameContains && oldNameContains) return 'both';
-  if (oldNameContains && !nameContains) return 'old_name';
-  if (nameContains) return 'name';
-
-  // Fall back to token-level overlap for multi-word fuzzy queries
-  const tokens = normalizedQuery.split(' ').filter((t) => t.length >= 2);
-  if (tokens.length > 0 && company.normalizedOldName) {
-    const nameHits = tokens.filter((t) => company.normalizedName.includes(t)).length;
-    const oldHits = tokens.filter((t) => company.normalizedOldName.includes(t)).length;
-    if (oldHits > nameHits) return 'old_name';
-    if (oldHits > 0 && nameHits > 0) return 'both';
+  if (queryToken.length >= 2 && targetToken.startsWith(queryToken)) {
+    const lenRatio = queryToken.length / targetToken.length;
+    return { kind: 'prefix', quality: 0.86 + 0.1 * lenRatio };
   }
 
-  // Otherwise inspect Fuse match keys
-  const matchedKeys = new Set(fuseMatches.map((m) => m.key));
-  const hitName = matchedKeys.has('name') || matchedKeys.has('normalizedName');
-  const hitOldName =
-    matchedKeys.has('oldName') || matchedKeys.has('normalizedOldName');
-  const hitCin = matchedKeys.has('companyNumber');
+  if (queryToken.length >= 4 && targetToken.includes(queryToken)) {
+    return { kind: 'substring', quality: 0.82 };
+  }
 
-  if (hitOldName && !hitName) return 'old_name';
-  if (hitName && hitOldName) return 'both';
-  if (hitCin && !hitName && !hitOldName) return 'cin';
-  return 'name';
+  // Fuzzy edit-distance check for typos, missing/extra letters, and swaps
+  if (queryToken.length < 3 || targetToken.length < 3) {
+    return null;
+  }
+
+  const maxLen = Math.max(queryToken.length, targetToken.length);
+  if (Math.abs(queryToken.length - targetToken.length) > 2) {
+    return null;
+  }
+
+  let maxDist = 1;
+  if (queryToken.length >= 7 && targetToken.length >= 7) {
+    maxDist = 2;
+  } else if (
+    queryToken.length >= 6 &&
+    targetToken.length >= 6 &&
+    queryToken[0] === targetToken[0]
+  ) {
+    maxDist = 2;
+  }
+
+  const dist = damerauLevenshtein(queryToken, targetToken);
+  if (dist > maxDist) return null;
+
+  // For 3-char tokens, require same starting letter so unrelated 3-letter words don't cross-match
+  if (queryToken.length === 3 && queryToken[0] !== targetToken[0]) {
+    return null;
+  }
+
+  const quality = Math.max(0.55, 1 - dist / maxLen);
+  return { kind: 'fuzzy', quality };
 }
 
 /**
- * Computes direct exact/partial matches and Fuse.js fuzzy matches, ranked sensibly
- * so exact CINs and exact names always appear above approximate matches.
+ * Finds the best greedy 1-to-1 token alignment between query tokens and target tokens.
+ * Prevents one target word from satisfying two different query words.
  */
-function runRankedSearch(index, effectiveQuery, normalizedQuery) {
+function alignQueryTokens(queryTokens, targetTokens) {
+  if (queryTokens.length === 0 || targetTokens.length === 0) {
+    return { matchedCount: 0, exactCount: 0, prefixCount: 0, fuzzyCount: 0, avgQuality: 0 };
+  }
+
+  const usedTargets = new Set();
+  let matchedCount = 0;
+  let exactCount = 0;
+  let prefixCount = 0;
+  let fuzzyCount = 0;
+  let qualitySum = 0;
+
+  for (const qt of queryTokens) {
+    let bestIdx = -1;
+    let bestMatch = null;
+
+    for (let j = 0; j < targetTokens.length; j += 1) {
+      if (usedTargets.has(j)) continue;
+      const m = matchToken(qt, targetTokens[j]);
+      if (m && (!bestMatch || m.quality > bestMatch.quality)) {
+        bestMatch = m;
+        bestIdx = j;
+      }
+    }
+
+    if (bestMatch && bestIdx !== -1) {
+      usedTargets.add(bestIdx);
+      matchedCount += 1;
+      qualitySum += bestMatch.quality;
+      if (bestMatch.kind === 'exact') exactCount += 1;
+      else if (bestMatch.kind === 'prefix' || bestMatch.kind === 'substring') prefixCount += 1;
+      else fuzzyCount += 1;
+    }
+  }
+
+  return {
+    matchedCount,
+    exactCount,
+    prefixCount,
+    fuzzyCount,
+    avgQuality: matchedCount > 0 ? qualitySum / queryTokens.length : 0,
+  };
+}
+
+/**
+ * Evaluates a single company name field (either registered name or one previous name)
+ * against the cleaned query, returning a ranked score or null if not genuinely relevant.
+ *
+ * Lower score = higher relevance:
+ *   10..12 : Exact registered name match
+ *   20..22 : Exact previous name match
+ *   30..39 : Very strong name match (exact phrase / all tokens exact)
+ *   40..49 : Strong partial match (all tokens exact/prefix/substring)
+ *   50..59 : Fuzzy spelling match (validated token alignment + Fuse.js)
+ */
+function evaluateFieldMatch({
+  rawQueryLower,
+  normalizedQuery,
+  coreQuery,
+  coreTokens,
+  rawFieldLower,
+  normalizedField,
+  coreField,
+  fieldTokens,
+  isOldField,
+  fuseScore,
+}) {
+  if (!coreField || coreTokens.length === 0) return null;
+
+  const oldPenalty = isOldField ? 5 : 0;
+
+  // Tier 1 & Tier 2: Exact full-name matches (character-exact -> normalized-exact -> suffix-stripped-exact)
+  if (rawFieldLower && rawFieldLower === rawQueryLower) {
+    return {
+      score: isOldField ? 19.5 : 9.5,
+      matchType: isOldField ? 'old-name-exact' : 'name-exact',
+    };
+  }
+
+  if (normalizedField === normalizedQuery) {
+    return {
+      score: isOldField ? 20 : 10,
+      matchType: isOldField ? 'old-name-exact' : 'name-exact',
+    };
+  }
+
+  if (coreField === coreQuery) {
+    return {
+      score: isOldField ? 21 : 11,
+      matchType: isOldField ? 'old-name-exact' : 'name-exact',
+    };
+  }
+
+  // Token alignment check
+  const alignment = alignQueryTokens(coreTokens, fieldTokens);
+  const totalTokens = coreTokens.length;
+
+  // Tier 3: Very strong match (contiguous phrase or all tokens exact)
+  if (coreQuery.length >= 2 && coreField.startsWith(coreQuery)) {
+    return {
+      score: 30 + oldPenalty,
+      matchType: isOldField ? 'old-name-strong' : 'name-strong',
+    };
+  }
+
+  if (coreQuery.length >= 3 && coreField.includes(coreQuery)) {
+    return {
+      score: 32 + oldPenalty,
+      matchType: isOldField ? 'old-name-strong' : 'name-strong',
+    };
+  }
+
+  if (alignment.matchedCount === totalTokens && alignment.exactCount === totalTokens) {
+    return {
+      score: 33 + oldPenalty,
+      matchType: isOldField ? 'old-name-strong' : 'name-strong',
+    };
+  }
+
+  // Tier 4: Strong partial match (all query tokens match via exact/prefix/substring)
+  if (alignment.matchedCount === totalTokens && alignment.fuzzyCount === 0) {
+    return {
+      score: 40 + oldPenalty + (1 - alignment.avgQuality) * 3,
+      matchType: isOldField ? 'old-name-partial' : 'name-partial',
+    };
+  }
+
+  // Tier 5: Fuzzy spelling match
+  if (totalTokens === 1) {
+    const qToken = coreTokens[0];
+    // For single-word queries, allow validated token fuzzy match OR tight Fuse.js match
+    if (alignment.matchedCount === 1) {
+      return {
+        score: 50 + oldPenalty + (1 - alignment.avgQuality) * 4,
+        matchType: isOldField ? 'old-name-fuzzy' : 'name-fuzzy',
+      };
+    }
+    if (
+      qToken.length >= 4 &&
+      typeof fuseScore === 'number' &&
+      fuseScore <= 0.28 &&
+      Math.abs(coreField.length - qToken.length) <= 3
+    ) {
+      return {
+        score: 54 + oldPenalty + fuseScore * 4,
+        matchType: isOldField ? 'old-name-fuzzy' : 'name-fuzzy',
+      };
+    }
+    return null;
+  }
+
+  // Multi-word fuzzy queries (N >= 2):
+  // Require ALL tokens to align for 2-word queries (eliminates unrelated common-word matches
+  // like "Kaveriya Foods" matching "Everline Food"), and at least ~75% for 3+ word queries.
+  const requiredTokens =
+    totalTokens === 2 ? 2 : Math.ceil(totalTokens * 0.75);
+
+  if (alignment.matchedCount >= requiredTokens && alignment.avgQuality >= 0.65) {
+    const missingPenalty = (totalTokens - alignment.matchedCount) * 2;
+    return {
+      score: 50 + oldPenalty + missingPenalty + (1 - alignment.avgQuality) * 4,
+      matchType: isOldField ? 'old-name-fuzzy' : 'name-fuzzy',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Computes direct CIN matches, exact/partial/fuzzy name matches across registered
+ * and all previous names, and ranks them by strict relevance tiers.
+ */
+function runRankedSearch(index, cleaned) {
+  const { effectiveQuery, normalizedQuery, coreQuery, coreTokens } = cleaned;
   const compactCinQuery = effectiveQuery.replace(/\s+/g, '').toLowerCase();
   const isCinMode = looksLikeCinQuery(effectiveQuery);
-  const scoredById = new Map();
 
-  const registerCandidate = (candidate) => {
-    const existing = scoredById.get(candidate.company.id);
-    if (!existing || candidate.score < existing.score) {
-      scoredById.set(candidate.company.id, candidate);
+  // Collect Fuse.js fuzzy scores per company so Fuse participates in single-word & multi-word fuzzy discovery
+  const fuseScoreById = new Map();
+  if (!isCinMode && coreQuery.length >= 2) {
+    const fuseHits = index.primaryFuse.search(coreQuery);
+    for (const hit of fuseHits) {
+      fuseScoreById.set(hit.item.id, hit.score ?? 0.5);
     }
-  };
+  }
 
-  // 1. Direct CIN / registration number & exact/substring name checks
+  const results = [];
+
   for (const company of index.companies) {
     const cin = company.normalizedCin;
 
+    // 1. CIN / Registration Number matching (Tier 0)
     if (compactCinQuery.length >= 2 && cin === compactCinQuery) {
-      registerCandidate({
+      results.push({
         company,
-        score: -10,
+        score: 0,
         matchType: 'cin-exact',
         matchReason: 'cin',
-        fuseMatches: [],
       });
       continue;
     }
 
     if (compactCinQuery.length >= 3 && cin.startsWith(compactCinQuery)) {
-      registerCandidate({
+      results.push({
         company,
-        score: -8,
+        score: 1,
         matchType: 'cin-prefix',
         matchReason: 'cin',
-        fuseMatches: [],
       });
       continue;
     }
 
     if (compactCinQuery.length >= 3 && isCinMode && cin.includes(compactCinQuery)) {
-      registerCandidate({
+      results.push({
         company,
-        score: -6,
+        score: 2,
         matchType: 'cin-partial',
         matchReason: 'cin',
-        fuseMatches: [],
       });
       continue;
     }
 
-    if (normalizedQuery.length >= 2) {
-      if (company.normalizedName === normalizedQuery) {
-        registerCandidate({
+    // If user typed a clear CIN that didn't match, don't run name fuzzy matching against it
+    if (isCinMode) continue;
+
+    // Edge case: user typed ONLY legal suffixes (e.g. "Private Limited" or "LLP")
+    if (coreTokens.length === 0 && normalizedQuery.length >= 2) {
+      const nameHit = company.normalizedName.includes(normalizedQuery);
+      const oldHit = company.normalizedOldNames.some((o) => o.includes(normalizedQuery));
+      if (nameHit || oldHit) {
+        results.push({
           company,
-          score: -5,
-          matchType: 'name-exact',
-          matchReason:
-            company.normalizedOldName === normalizedQuery ? 'both' : 'name',
-          fuseMatches: [],
-        });
-      } else if (
-        company.normalizedOldName &&
-        company.normalizedOldName === normalizedQuery
-      ) {
-        registerCandidate({
-          company,
-          score: -4.5,
-          matchType: 'old-name-exact',
-          matchReason: 'old_name',
-          fuseMatches: [],
-        });
-      } else if (company.normalizedName.includes(normalizedQuery)) {
-        const starts = company.normalizedName.startsWith(normalizedQuery);
-        registerCandidate({
-          company,
-          score: starts ? -3 : -2,
-          matchType: 'name-substring',
-          matchReason:
-            company.normalizedOldName &&
-            company.normalizedOldName.includes(normalizedQuery)
-              ? 'both'
-              : 'name',
-          fuseMatches: [],
-        });
-      } else if (
-        company.normalizedOldName &&
-        company.normalizedOldName.includes(normalizedQuery)
-      ) {
-        registerCandidate({
-          company,
-          score: -1.5,
-          matchType: 'old-name-substring',
-          matchReason: 'old_name',
-          fuseMatches: [],
+          score: nameHit ? 48 : 49,
+          matchType: nameHit ? 'name-partial' : 'old-name-partial',
+          matchReason: nameHit && oldHit ? 'both' : oldHit ? 'old_name' : 'name',
         });
       }
+      continue;
     }
-  }
 
-  // 2. Fuse.js fuzzy search for spelling mistakes & approximate matches.
-  // Skip fuzzy name noise when user clearly entered a registration number that already matched directly.
-  if (!isCinMode || scoredById.size === 0) {
-    const queryForFuse = normalizedQuery || effectiveQuery;
-    const fuseResults = index.primaryFuse.search(queryForFuse);
+    if (effectiveQuery.length < 2) continue;
 
-    for (const hit of fuseResults) {
-      const company = hit.item;
-      // Avoid matching random CIN fragments against normal text searches
-      if (
-        !isCinMode &&
-        hit.matches?.every((m) => m.key === 'companyNumber') &&
-        hit.score > 0.25
-      ) {
-        continue;
-      }
+    const fuseScore = fuseScoreById.get(company.id);
+    const rawQueryLower = effectiveQuery.toLowerCase();
 
-      const matchReason = inferMatchReason(
-        company,
-        effectiveQuery,
+    // 2. Evaluate registered company name
+    const nameEval = evaluateFieldMatch({
+      rawQueryLower,
+      normalizedQuery,
+      coreQuery,
+      coreTokens,
+      rawFieldLower: company.name.toLowerCase(),
+      normalizedField: company.normalizedName,
+      coreField: company.coreName,
+      fieldTokens: company.coreNameTokens,
+      isOldField: false,
+      fuseScore,
+    });
+
+    // 3. Evaluate EVERY previous/old company name
+    let bestOldEval = null;
+    for (let i = 0; i < company.coreOldNames.length; i += 1) {
+      const oldEval = evaluateFieldMatch({
+        rawQueryLower,
         normalizedQuery,
-        hit.matches
-      );
-
-      registerCandidate({
-        company,
-        score: hit.score ?? 0.5,
-        matchType: 'fuzzy',
-        matchReason,
-        fuseMatches: hit.matches || [],
+        coreQuery,
+        coreTokens,
+        rawFieldLower: company.oldNames[i].toLowerCase(),
+        normalizedField: company.normalizedOldNames[i],
+        coreField: company.coreOldNames[i],
+        fieldTokens: company.coreOldNameTokensList[i],
+        isOldField: true,
+        fuseScore,
       });
+      if (oldEval && (!bestOldEval || oldEval.score < bestOldEval.score)) {
+        bestOldEval = oldEval;
+      }
     }
+
+    if (!nameEval && !bestOldEval) continue;
+
+    let bestEval;
+    let matchReason;
+
+    if (nameEval && bestOldEval) {
+      bestEval = nameEval.score <= bestOldEval.score ? nameEval : bestOldEval;
+      matchReason = 'both';
+    } else if (nameEval) {
+      bestEval = nameEval;
+      matchReason = 'name';
+    } else {
+      bestEval = bestOldEval;
+      matchReason = 'old_name';
+    }
+
+    results.push({
+      company,
+      score: bestEval.score,
+      matchType: bestEval.matchType,
+      matchReason,
+    });
   }
 
-  // 3. Deterministic ranking: match score -> Active status first -> alphabetical name -> CIN
-  return Array.from(scoredById.values()).sort((a, b) => {
+  // Deterministic ranking: relevance score -> Active status first -> alphabetical name -> CIN
+  return results.sort((a, b) => {
     const scoreDiff = a.score - b.score;
     if (Math.abs(scoreDiff) > 0.001) return scoreDiff;
 
@@ -318,24 +540,19 @@ function runRankedSearch(index, effectiveQuery, normalizedQuery) {
  * Generates up to 5 alternative search terms from the real CSV dataset when no results match.
  * Never invents names.
  */
-function buildAlternativeSuggestions(index, effectiveQuery, normalizedQuery, limit = 5) {
-  const target = normalizedQuery || effectiveQuery;
+function buildAlternativeSuggestions(index, cleaned, limit = 5) {
+  const target = cleaned.coreQuery || cleaned.effectiveQuery;
   if (!target || target.length < 2) return [];
 
   const suggestions = [];
   const seen = new Set();
 
-  // First try looser Fuse.js match against full company & previous names
   const looseHits = index.suggestionFuse.search(target, { limit: 15 });
 
   for (const hit of looseHits) {
     const company = hit.item;
-    const matchedOld = hit.matches?.some(
-      (m) => m.key === 'normalizedOldName' || m.key === 'oldName'
-    );
-    const matchedName = hit.matches?.some(
-      (m) => m.key === 'normalizedName' || m.key === 'name'
-    );
+    const matchedOld = hit.matches?.some((m) => m.key === 'coreOldNames');
+    const matchedName = hit.matches?.some((m) => m.key === 'coreName');
 
     const candidateText =
       matchedOld && !matchedName && company.oldName ? company.oldName : company.name;
@@ -353,7 +570,6 @@ function buildAlternativeSuggestions(index, effectiveQuery, normalizedQuery, lim
     if (suggestions.length >= limit) break;
   }
 
-  // If still empty (e.g., multi-word query with one garbage word), try first meaningful word
   if (suggestions.length < limit) {
     const words = target.split(' ').filter((w) => w.length >= 3);
     for (const word of words) {
@@ -410,7 +626,8 @@ function buildFilterHint(unfilteredResults, stateFilter, statusFilter) {
  * Main entry point combining search query, State filter, and Status filter.
  */
 export function searchCompanies(index, { query = '', state = '', status = '' } = {}) {
-  const { effectiveQuery, normalizedQuery, wasTruncated } = cleanSearchQuery(query);
+  const cleaned = cleanSearchQuery(query);
+  const { effectiveQuery, wasTruncated } = cleaned;
   const stateFilter = state.trim();
   const statusFilter = status.trim();
   const activeFiltersCount = (stateFilter ? 1 : 0) + (statusFilter ? 1 : 0);
@@ -429,7 +646,6 @@ export function searchCompanies(index, { query = '', state = '', status = '' } =
     };
   }
 
-  // Helpful empty state before the user types a query or selects a filter
   if (!effectiveQuery && activeFiltersCount === 0) {
     return {
       results: [],
@@ -447,14 +663,12 @@ export function searchCompanies(index, { query = '', state = '', status = '' } =
   let unfilteredResults;
 
   if (!effectiveQuery) {
-    // Filter-only browsing mode
     unfilteredResults = index.companies
       .map((company) => ({
         company,
         score: 0,
         matchType: 'filter',
         matchReason: 'filter',
-        fuseMatches: [],
       }))
       .sort((a, b) => {
         const statusA = STATUS_SORT_PRIORITY[a.company.status] ?? 99;
@@ -465,7 +679,7 @@ export function searchCompanies(index, { query = '', state = '', status = '' } =
         return a.company.companyNumber.localeCompare(b.company.companyNumber);
       });
   } else {
-    unfilteredResults = runRankedSearch(index, effectiveQuery, normalizedQuery);
+    unfilteredResults = runRankedSearch(index, cleaned);
   }
 
   const filteredResults = unfilteredResults
@@ -488,7 +702,7 @@ export function searchCompanies(index, { query = '', state = '', status = '' } =
     if (activeFiltersCount > 0 && unfilteredResults.length > 0) {
       filterHint = buildFilterHint(unfilteredResults, stateFilter, statusFilter);
     } else {
-      suggestions = buildAlternativeSuggestions(index, effectiveQuery, normalizedQuery);
+      suggestions = buildAlternativeSuggestions(index, cleaned);
     }
   }
 

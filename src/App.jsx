@@ -29,7 +29,7 @@ export default function App() {
   } = useCompanySearch();
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+    <div className="min-h-screen flex flex-col bg-white text-slate-900">
       <Header totalRecords={totalRecords} />
 
       {/* Navy hero band transitioning into the clean white search panel */}
