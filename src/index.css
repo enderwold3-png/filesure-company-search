@@ -18,6 +18,8 @@
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   body {
@@ -31,6 +33,13 @@
   background-color: #dbeafe;
   color: #0f2942;
   border-radius: 3px;
-  padding: 0 2px;
+  padding: 0 3px;
   font-weight: 600;
+}
+
+.select-clean {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  background-image: none;
 }
