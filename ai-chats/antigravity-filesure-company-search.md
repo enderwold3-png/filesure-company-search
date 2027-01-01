@@ -1,9 +1,10 @@
-# FileSure – Company Search: Complete AI Conversation History
+# Antigravity Chat – FileSure Company Search (Complete AI Conversation History)
 
+- **Tool:** Google Antigravity (local desktop app)
 - **Conversation ID:** `6c7325f1-cf71-47bf-ae59-e072e67d9ba6`
 - **Title:** FileSure Company Search App Architecture
 - **Source:** Complete verbatim export from `transcript_full.jsonl` (exact original untruncated messages in chronological order)
-- **Share Link:** Not programmatically accessible — must be generated manually in the UI if sharing is supported
+- **Share Link:** Not supported by Google Antigravity (no native public share URL feature)
 - **Total Exported Messages:** 54 (19 User, 35 Assistant)
 - **Note:** Internal tool-call payloads, hidden system messages, and private reasoning tokens are excluded so this file contains the exact original user prompts and assistant responses. The final meta-request asking to export this chat history is excluded because it was in progress when this file was written.
 
